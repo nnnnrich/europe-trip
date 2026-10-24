@@ -1,0 +1,22 @@
+# Pings the Supabase database twice a week so the free project doesn't get paused
+# for inactivity. Uses a dummy trip code, so it reads nothing and needs no secrets.
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: '0 3 * * 1,4'   # Mon & Thu 03:00 UTC
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping database
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 60 \
+            -X POST 'https://wgwsqbrwxetboxcfktxv.supabase.co/rest/v1/rpc/pull_items' \
+            -H 'apikey: sb_publishable_pY3r-SkNc6axcEP82Io26Q_Maz8mi_B' \
+            -H 'Content-Type: application/json' \
+            -d '{"p_code":"keep-alive-ping-0000","p_since":0}')
+          echo "HTTP $code"
+          [ "$code" = 200 ]
