@@ -2,7 +2,7 @@
 
 /* =========================================================
    歐洲行 — offline-first trip planner
-   資料存在 localStorage；有網路時透過 Supabase RPC 同步。
+   資料存在 localStorage；有網路時透過 Firebase Firestore（REST）同步。
    ========================================================= */
 
 const CFG = window.APP_CONFIG || {};
@@ -10,7 +10,7 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
-const LS = { items: 'trip.items.v1', code: 'trip.code', cursor: 'trip.cursor', me: 'trip.me', tab: 'trip.tab', seg: 'trip.seg' };
+const LS = { items: 'trip.items.v1', code: 'trip.code', cursor: 'trip.cursor', backend: 'trip.backend', me: 'trip.me', tab: 'trip.tab', seg: 'trip.seg' };
 function lsGet(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { } }
 
@@ -463,7 +463,7 @@ function openSettings() {
   const s = S();
   editing = { kind: 'settings' };
   const code = lsGet(LS.code, '');
-  const syncOn = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY);
+  const syncOn = syncConfigured();
   $('#sheet-title').textContent = '設定';
   $('#sheet-body').innerHTML = `
     <form class="form" id="edit-form">
@@ -478,7 +478,7 @@ function openSettings() {
 
     <div class="settings-block">
       <h3>👥 和旅伴同步</h3>
-      ${!syncOn ? `<p class="hint">尚未設定 Supabase（config.js），目前資料只存在這支手機。</p>` : code ? `
+      ${!syncOn ? `<p class="hint">尚未設定雲端同步（config.js），目前資料只存在這支手機。</p>` : code ? `
         <div class="code-box">${esc(code)}</div>
         <div class="actions"><button class="btn" data-copy="${esc(code)}">複製行程代碼</button><button class="btn" data-action="leave">更換代碼</button></div>
         <p class="hint">把這組代碼傳給旅伴，請對方在自己的 app 裡「加入行程」輸入同一組代碼，就會看到同一份資料。代碼等同密碼，不要公開。</p>` : `
@@ -526,40 +526,94 @@ function setCode(code) {
 
 let syncState = 'idle', syncTimer = null, syncing = false, fullPullDone = false;
 
-async function rpc(fn, body) {
-  const r = await fetch(`${CFG.SUPABASE_URL.replace(/\/$/, '')}/rest/v1/rpc/${fn}`, {
-    method: 'POST',
-    headers: { apikey: CFG.SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+// Firestore layout: trips/{trip code}/items/{item id}. The trip code is the secret —
+// security rules (firestore.rules) only allow access when you know the full code.
+const BACKEND = 'firebase-1';
+const syncConfigured = () => !!(CFG.FIREBASE_API_KEY && CFG.FIREBASE_PROJECT_ID);
+const fsDb = () => `projects/${CFG.FIREBASE_PROJECT_ID}/databases/(default)`;
+const fsDoc = (code, id) => `${fsDb()}/documents/trips/${code}/items/${id}`;
+
+async function fs(path, body) {
+  const r = await fetch(`https://firestore.googleapis.com/v1/${path}?key=${encodeURIComponent(CFG.FIREBASE_API_KEY)}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
-  const txt = await r.text();
-  return txt ? JSON.parse(txt) : null;
+  if (!r.ok) { const e = new Error(`${r.status} ${await r.text()}`); e.status = r.status; throw e; }
+  return r.json();
+}
+
+const toWrite = (code, i) => ({
+  update: {
+    name: fsDoc(code, i.id),
+    fields: {
+      kind: { stringValue: i.kind },
+      data: { stringValue: JSON.stringify(i.data ?? {}) },
+      updated_at: { integerValue: String(i.updated_at) },
+      deleted: { booleanValue: !!i.deleted },
+    },
+  },
+  updateTransforms: [{ fieldPath: 'srv', setToServerValue: 'REQUEST_TIME' }],
+});
+
+function fromDoc(doc) {
+  const f = doc.fields || {};
+  let data = {};
+  try { data = JSON.parse(f.data?.stringValue || '{}'); } catch { }
+  return {
+    id: decodeURIComponent(doc.name.split('/').pop()), kind: f.kind?.stringValue, data,
+    updated_at: Number(f.updated_at?.integerValue || 0), deleted: !!f.deleted?.booleanValue,
+    srv: Date.parse(f.srv?.timestampValue || 0) || 0,
+  };
+}
+
+async function pullRemote(code, sinceMs) {
+  // small overlap so writes that committed slightly out of order aren't missed (merging is idempotent)
+  const since = new Date(Math.max(0, sinceMs - 30000)).toISOString();
+  const res = await fs(`${fsDb()}/documents/trips/${code}:runQuery`, {
+    structuredQuery: {
+      from: [{ collectionId: 'items' }],
+      where: { fieldFilter: { field: { fieldPath: 'srv' }, op: 'GREATER_THAN', value: { timestampValue: since } } },
+      orderBy: [{ field: { fieldPath: 'srv' }, direction: 'ASCENDING' }],
+    },
+  });
+  return res.filter(r => r.document).map(r => fromDoc(r.document));
+}
+
+async function pushRemote(code, list) {
+  // returns ids the server refused (it already has a newer version)
+  const rejected = [];
+  for (let i = 0; i < list.length; i += 200) {
+    const chunk = list.slice(i, i + 200);
+    try {
+      await fs(`${fsDb()}/documents:commit`, { writes: chunk.map(it => toWrite(code, it)) });
+    } catch (e) {
+      if (e.status !== 403) throw e;
+      // one stale item fails the whole batch — retry one by one
+      for (const it of chunk) {
+        try { await fs(`${fsDb()}/documents:commit`, { writes: [toWrite(code, it)] }); }
+        catch (e2) { if (e2.status === 403) rejected.push(it.id); else throw e2; }
+      }
+    }
+  }
+  return rejected;
 }
 
 function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), 1200); }
 
 async function sync(force) {
   const code = lsGet(LS.code, '');
-  if (!CFG.SUPABASE_URL || !CFG.SUPABASE_ANON_KEY || !code) { syncState = 'off'; renderSyncPill(); return; }
+  if (!syncConfigured() || !code) { syncState = 'off'; renderSyncPill(); return; }
   if (syncing) { if (force) scheduleSync(); return; }
   if (!navigator.onLine) { syncState = 'offline'; renderSyncPill(); return; }
   syncing = true; syncState = 'syncing'; renderSyncPill();
   try {
-    const dirty = [...items.values()].filter(i => i.dirty);
-    if (dirty.length) {
-      await rpc('push_items', { p_code: code, p_items: dirty.map(({ id, kind, data, updated_at, deleted }) => ({ id, kind, data, updated_at, deleted })) });
-      // only clear the flag if the item wasn't edited again while we were pushing
-      dirty.forEach(i => { if (items.get(i.id) === i) items.set(i.id, { ...i, dirty: false }); });
-      persist();
-    }
+    // 1) pull first, so stale local edits are replaced before we try to push them
     const since = fullPullDone ? lsGet(LS.cursor, 0) : 0;
-    const rows = await rpc('pull_items', { p_code: code, p_since: since }) || [];
+    const rows = await pullRemote(code, since);
     let cursor = since, changed = false;
     for (const r of rows) {
-      cursor = Math.max(cursor, Number(r.rev));
+      cursor = Math.max(cursor, r.srv);
       const cur = items.get(r.id);
-      const remote = { id: r.id, kind: r.kind, data: r.data, updated_at: Number(r.updated_at), deleted: r.deleted, dirty: false };
+      const remote = { id: r.id, kind: r.kind, data: r.data, updated_at: r.updated_at, deleted: r.deleted, dirty: false };
       if (!cur || (cur.dirty ? remote.updated_at > cur.updated_at : remote.updated_at >= cur.updated_at)) {
         if (!cur || JSON.stringify(cur.data) !== JSON.stringify(remote.data) || cur.deleted !== remote.deleted) changed = true;
         items.set(r.id, remote);
@@ -567,6 +621,15 @@ async function sync(force) {
     }
     fullPullDone = true;
     lsSet(LS.cursor, cursor);
+
+    // 2) push local edits
+    const dirty = [...items.values()].filter(i => i.dirty);
+    if (dirty.length) {
+      const rejected = await pushRemote(code, dirty);
+      // only clear the flag if the item wasn't edited again while we were pushing
+      dirty.forEach(i => { if (items.get(i.id) === i) items.set(i.id, { ...i, dirty: false }); });
+      if (rejected.length) fullPullDone = false; // someone has newer versions — fetch everything next time
+    }
     persist();
     syncState = 'ok';
     if (changed) render();
@@ -659,7 +722,7 @@ document.addEventListener('click', e => {
     case 'newcode': setCode(genCode()); return openSettings();
     case 'join': {
       const v = $('#join-code').value.trim().toLowerCase();
-      if (v.length < 12) return toast('代碼不正確');
+      if (v.length < 20) return toast('代碼不正確');
       setCode(v); toast('已加入，正在同步…'); return openSettings();
     }
     case 'leave':
@@ -692,6 +755,15 @@ setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 60000
 /* ---------------- boot ---------------- */
 
 (function boot() {
+  // moved from Supabase to Firebase: upload everything this phone has once, so nothing is lost
+  if (lsGet(LS.backend, '') !== BACKEND) {
+    if (lsGet(LS.code, '')) {
+      for (const [id, it] of items) items.set(id, { ...it, dirty: true });
+      persist();
+    }
+    lsSet(LS.cursor, 0);
+    lsSet(LS.backend, BACKEND);
+  }
   const join = new URLSearchParams(location.search).get('join');
   if (join && !lsGet(LS.code, '')) { setCode(join.trim().toLowerCase()); history.replaceState(null, '', location.pathname); }
   render();

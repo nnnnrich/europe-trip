@@ -1,5 +1,6 @@
-// Supabase 連線設定（anon / publishable key 本來就是公開用的，可以放在這裡）
+// Firebase 連線設定（Web API key 本來就是公開用的，可以放在這裡；
+// 真正的保護是 firestore.rules：要知道完整的行程代碼才讀寫得到）
 window.APP_CONFIG = {
-  SUPABASE_URL: 'https://wgwsqbrwxetboxcfktxv.supabase.co',
-  SUPABASE_ANON_KEY: 'sb_publishable_pY3r-SkNc6axcEP82Io26Q_Maz8mi_B',
+  FIREBASE_API_KEY: 'AIzaSyBB8b4jyJ0m2lMaYg0-n-ru3LqBD0FeSu4',
+  FIREBASE_PROJECT_ID: 'europe-trip-aad42',
 };
