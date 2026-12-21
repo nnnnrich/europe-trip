@@ -752,6 +752,13 @@ window.addEventListener('offline', () => { syncState = 'offline'; renderSyncPill
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { render(); sync(); } });
 setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 60000);
 
+/* Taiwan time in the header */
+const twFmt = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function renderTwClock() { const el = $('#tw-clock'); if (el) el.textContent = '🇹🇼 ' + twFmt.format(new Date()); }
+renderTwClock();
+setInterval(renderTwClock, 30000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') renderTwClock(); });
+
 /* ---------------- boot ---------------- */
 
 (function boot() {

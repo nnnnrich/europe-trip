@@ -37,6 +37,7 @@ h1, h2, h3 { margin: 0; font-weight: 700; }
 .top-inner { display: flex; align-items: center; gap: 10px; height: 52px; max-width: 720px; margin: 0 auto; }
 #trip-name { font-size: 19px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pill { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: var(--card); border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+#tw-clock { color: var(--ink); font-variant-numeric: tabular-nums; }
 .pill.ok { color: var(--green); background: var(--green-soft); border-color: transparent; }
 .pill.err { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
 .icon-btn { font-size: 22px; width: 36px; height: 36px; display: grid; place-items: center; color: var(--muted); }
